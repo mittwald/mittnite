@@ -104,6 +104,10 @@ type BaseJobConfig struct {
 	TimestampFormat       string `hcl:"timestampFormat" json:"timestampFormat"` // defaults to RFC3339
 	CustomTimestampFormat string `hcl:"customTimestampFormat" json:"customTimestampFormat"`
 	EnableNamePrefix      *bool  `hcl:"enableNamePrefix" json:"enableNamePrefix"`
+
+	// StopTimeout is the time between SIGTERM and SIGKILL when mittnite shuts
+	// down (Go duration, e.g. "15m"); defaults to 10s
+	StopTimeout string `hcl:"stopTimeout" json:"stopTimeout,omitempty"`
 }
 
 // TimestampsEnabled reports whether the job's output lines should be prefixed
@@ -135,6 +139,11 @@ type JobConfig struct {
 	MaxAttempts_ *int    `hcl:"max_attempts" json:"-,omitempty"` // deprecated
 	MaxAttempts  *int    `hcl:"maxAttempts" json:"maxAttempts,omitempty"`
 	OneTime      bool    `hcl:"oneTime" json:"oneTime"`
+
+	// shutdown order: on shutdown, the job gets its SIGTERM only after all
+	// jobs named in StopAfter have exited, and after StopDelay (Go duration)
+	StopAfter []string `hcl:"stopAfter" json:"stopAfter,omitempty"`
+	StopDelay string   `hcl:"stopDelay" json:"stopDelay,omitempty"`
 
 	// fields required for lazy activation
 	Laziness  *Laziness  `hcl:"lazy" json:"lazy"`

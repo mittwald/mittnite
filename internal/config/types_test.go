@@ -98,3 +98,36 @@ func TestApplyJobLogDefaultsOffKeepsExplicitOptIn(t *testing.T) {
 	require.True(t, ign.Jobs[1].TimestampsEnabled())
 	require.True(t, ign.Jobs[1].NamePrefixEnabled())
 }
+
+func TestHCLParsesStopOptions(t *testing.T) {
+	src := `
+job "salt-api" {
+  command = "salt-api"
+  stopTimeout = "14m"
+}
+
+job "salt-master" {
+  command = "salt-master"
+  stopAfter = ["salt-api"]
+  stopDelay = "30s"
+  stopTimeout = "1m"
+}
+
+boot "init" {
+  command = "true"
+  stopTimeout = "20s"
+}
+`
+
+	ign := &Ignition{}
+	require.NoError(t, hcl.Unmarshal([]byte(src), ign))
+	require.Len(t, ign.Jobs, 2)
+
+	require.Equal(t, "14m", ign.Jobs[0].StopTimeout)
+	require.Empty(t, ign.Jobs[0].StopAfter)
+	require.Equal(t, []string{"salt-api"}, ign.Jobs[1].StopAfter)
+	require.Equal(t, "30s", ign.Jobs[1].StopDelay)
+	require.Equal(t, "1m", ign.Jobs[1].StopTimeout)
+	require.Len(t, ign.BootJobs, 1)
+	require.Equal(t, "20s", ign.BootJobs[0].StopTimeout)
+}

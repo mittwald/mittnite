@@ -274,10 +274,11 @@ func (job *baseJob) startOnce(ctx context.Context, process chan<- *os.Process) e
 	case <-ctx.Done():
 		// ctx canceled, try to terminate job
 		_ = syscall.Kill(-job.cmd.Process.Pid, syscall.SIGTERM)
-		l.Info("sent SIGTERM to job's process group")
+		stopTimeout := job.effectiveStopTimeout()
+		l.WithField("job.stopTimeout", stopTimeout.String()).Info("sent SIGTERM to job's process group")
 
 		select {
-		case <-time.After(time.Second * ShutdownWaitingTimeSeconds):
+		case <-time.After(stopTimeout):
 			// process seems to hang, kill process
 			_ = syscall.Kill(-job.cmd.Process.Pid, syscall.SIGKILL)
 			l.Error("forcefully killed job")

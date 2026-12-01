@@ -19,6 +19,7 @@ func NewRunner(ctx context.Context, api *Api, keepRunning bool, ignitionConfig *
 		bootJobs:       make([]*BootJob, 0, len(ignitionConfig.BootJobs)),
 		api:            api,
 		keepRunning:    keepRunning,
+		jobStops:       map[string][]*jobStop{},
 	}
 }
 
@@ -74,7 +75,7 @@ func (r *Runner) Boot() error {
 	case <-r.ctx.Done():
 		log.Info("context cancelled, waiting for boot jobs to shut down")
 		done := waitGroupToChannel(&wg)
-		timeout := time.After((ShutdownWaitingTimeSeconds + 5) * time.Second)
+		timeout := time.After(r.bootShutdownTimeout())
 		for {
 			select {
 			case <-done:
@@ -98,6 +99,8 @@ func (r *Runner) Boot() error {
 func (r *Runner) Run() error {
 	r.errChan = make(chan error)
 	r.waitGroup = &sync.WaitGroup{}
+	r.runDone = make(chan struct{})
+	defer close(r.runDone)
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 
@@ -127,6 +130,10 @@ func (r *Runner) Run() error {
 		// handle errors
 		case err := <-r.errChan:
 			log.WithError(err).Error("job failed")
+			// the remaining jobs no longer follow the parent context; stop
+			// them in order and wait for that before giving up
+			r.stopJobsInOrder()
+			_ = r.waitForJobsToShutDown()
 			return err
 		}
 	}
@@ -138,7 +145,7 @@ func (r *Runner) Run() error {
 // send. The timeout is a safety net in case a job goroutine hangs anyway.
 func (r *Runner) waitForJobsToShutDown() error {
 	done := waitGroupToChannel(r.waitGroup)
-	timeout := time.After((ShutdownWaitingTimeSeconds + 5) * time.Second)
+	timeout := time.After(r.effectiveShutdownTimeout())
 
 	for {
 		select {
@@ -153,6 +160,19 @@ func (r *Runner) waitForJobsToShutDown() error {
 			return r.ctx.Err()
 		}
 	}
+}
+
+// bootShutdownTimeout is the safety net for boot jobs on shutdown: their
+// longest stopTimeout plus 5 seconds.
+func (r *Runner) bootShutdownTimeout() time.Duration {
+	longest := ShutdownWaitingTimeSeconds * time.Second
+	for _, job := range r.bootJobs {
+		if d := job.effectiveStopTimeout(); d > longest {
+			longest = d
+		}
+	}
+
+	return longest + 5*time.Second
 }
 
 func (r *Runner) tick() {
@@ -188,6 +208,10 @@ func (r *Runner) tick() {
 }
 
 func (r *Runner) Init() error {
+	if err := validateStopOrder(r.IgnitionConfig.Jobs); err != nil {
+		return err
+	}
+
 	for j := range r.IgnitionConfig.Jobs {
 		var job Job
 		var err error
@@ -204,10 +228,31 @@ func (r *Runner) Init() error {
 		r.addJobIfNotExists(job)
 	}
 
+	r.shutdownTimeout = stopBudget(r.jobs)
+
 	return nil
 }
 
+// effectiveShutdownTimeout falls back to the budget of the current jobs when
+// Init has not run (e.g. in tests that assemble the runner by hand).
+func (r *Runner) effectiveShutdownTimeout() time.Duration {
+	if r.shutdownTimeout > 0 {
+		return r.shutdownTimeout
+	}
+	return stopBudget(r.jobs)
+}
+
 func (r *Runner) exec() {
+	// stop the jobs in order once mittnite shuts down
+	runDone := r.runDone
+	go func() {
+		select {
+		case <-r.ctx.Done():
+			r.stopJobsInOrder()
+		case <-runDone:
+		}
+	}()
+
 	for i := range r.jobs {
 		r.startJob(r.jobs[i], JobPhaseReasonUnknown)
 	}
@@ -240,13 +285,30 @@ func (r *Runner) startJob(job Job, initialPhase JobPhaseReason) {
 
 	job.Init()
 
+	// the job gets its own context, so the shutdown can stop jobs in the
+	// configured order (stopJobsInOrder) instead of all at once
+	ctx, cancel := context.WithCancel(context.Background())
+	stop := &jobStop{cancel: cancel, done: make(chan struct{})}
+	if o, ok := job.(stopOrderer); ok {
+		stop.after = o.stopAfterJobs()
+		stop.delay = o.stopDelayDuration()
+	}
+
+	r.registerJobStop(job.GetName(), stop)
+
 	r.waitGroup.Add(1)
 	go func() {
-		defer func() {
-			r.waitGroup.Done()
-		}()
+		defer r.waitGroup.Done()
 
-		if err := job.Run(r.ctx, r.errChan); err != nil {
+		err := job.Run(ctx, r.errChan)
+
+		// release jobs waiting for this one (stopAfter) before reporting an
+		// error, which may block until the runner reads it
+		cancel()
+		r.unregisterJobStop(job.GetName(), stop)
+		close(stop.done)
+
+		if err != nil {
 			r.errChan <- err
 		}
 	}()

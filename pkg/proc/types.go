@@ -2,6 +2,7 @@ package proc
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"os"
 	"os/exec"
@@ -16,6 +17,8 @@ import (
 )
 
 const (
+	// ShutdownWaitingTimeSeconds is the default stopTimeout of a job: the
+	// time between SIGTERM and SIGKILL when mittnite shuts down
 	ShutdownWaitingTimeSeconds = 10
 )
 
@@ -50,7 +53,28 @@ type Runner struct {
 	errChan     chan error
 	keepRunning bool
 
+	// stopMu guards jobStops and shuttingDown; job runs are started from
+	// Run and from the API, and a job may have more than one live run
+	stopMu       sync.Mutex
+	jobStops     map[string][]*jobStop
+	shuttingDown bool
+
+	// shutdownTimeout is the safety net for the job shutdown, see stopBudget
+	shutdownTimeout time.Duration
+	// runDone is closed when Run returns; it ends the shutdown watcher
+	runDone chan struct{}
+
 	IgnitionConfig *config.Ignition
+}
+
+// jobStop belongs to one started job goroutine: cancel tells the job to
+// terminate its process, done is closed once the goroutine has returned.
+type jobStop struct {
+	cancel context.CancelFunc
+	done   chan struct{}
+
+	after []string      // jobs that must have exited before the stop
+	delay time.Duration // wait after those before the stop
 }
 
 type Api struct {
@@ -86,6 +110,7 @@ type baseJob struct {
 	stdout       *os.File
 	stderr       *os.File
 	lastError    error
+	stopTimeout  time.Duration
 
 	phaseMu sync.Mutex
 	phase   JobPhase
@@ -103,6 +128,7 @@ type CommonJob struct {
 	Config *config.JobConfig
 
 	watchingFiles map[string]time.Time
+	stopDelay     time.Duration
 }
 
 type CommonJobStatus struct {
@@ -118,6 +144,7 @@ type LazyJob struct {
 	process *os.Process
 
 	lazyStartLock     sync.Mutex
+	processWg         sync.WaitGroup // running startOnce of the lazy process
 	activeConnections uint32
 
 	spinUpTimeout        time.Duration
@@ -204,6 +231,10 @@ func NewCommonJob(c *config.JobConfig) (*CommonJob, error) {
 		return nil, err
 	}
 
+	if err := j.parseStopConfig(); err != nil {
+		return nil, err
+	}
+
 	return &j, nil
 }
 
@@ -217,6 +248,10 @@ func NewLazyJob(c *config.JobConfig) (*LazyJob, error) {
 	j.baseJob.init(&c.BaseJobConfig)
 
 	if err := validateStdFiles(&c.BaseJobConfig); err != nil {
+		return nil, err
+	}
+
+	if err := j.parseStopConfig(); err != nil {
 		return nil, err
 	}
 
@@ -252,6 +287,12 @@ func NewBootJob(c *config.BootJobConfig) (*BootJob, error) {
 
 	bj.baseJob.init(&c.BaseJobConfig)
 
+	t, err := parseStopTimeout(c.StopTimeout)
+	if err != nil {
+		return nil, err
+	}
+	bj.stopTimeout = t
+
 	if ts := c.Timeout; ts != "" {
 		t, err := time.ParseDuration(ts)
 		if err != nil {
@@ -264,4 +305,60 @@ func NewBootJob(c *config.BootJobConfig) (*BootJob, error) {
 	}
 
 	return &bj, nil
+}
+
+// parseStopConfig reads stopTimeout and stopDelay of a common or lazy job.
+func (job *CommonJob) parseStopConfig() error {
+	t, err := parseStopTimeout(job.Config.StopTimeout)
+	if err != nil {
+		return err
+	}
+	job.stopTimeout = t
+
+	d, err := parseDuration("stopDelay", job.Config.StopDelay, 0)
+	if err != nil {
+		return err
+	}
+	job.stopDelay = d
+
+	return nil
+}
+
+// parseDuration parses a non-negative Go duration; an empty value yields def.
+func parseDuration(name, value string, def time.Duration) (time.Duration, error) {
+	if value == "" {
+		return def, nil
+	}
+
+	d, err := time.ParseDuration(value)
+	if err != nil {
+		return 0, fmt.Errorf("invalid %s %q: %w", name, value, err)
+	}
+	if d < 0 {
+		return 0, fmt.Errorf("invalid %s %q: must not be negative", name, value)
+	}
+
+	return d, nil
+}
+
+// parseStopTimeout parses a job's stopTimeout; it must be positive, an empty
+// value yields the default.
+func parseStopTimeout(value string) (time.Duration, error) {
+	d, err := parseDuration("stopTimeout", value, ShutdownWaitingTimeSeconds*time.Second)
+	if err != nil {
+		return 0, err
+	}
+	if d == 0 {
+		return 0, fmt.Errorf("invalid stopTimeout %q: must be positive", value)
+	}
+	return d, nil
+}
+
+// effectiveStopTimeout is the time between SIGTERM and SIGKILL on shutdown;
+// jobs built without a constructor (stopTimeout unset) get the default.
+func (job *baseJob) effectiveStopTimeout() time.Duration {
+	if job.stopTimeout <= 0 {
+		return ShutdownWaitingTimeSeconds * time.Second
+	}
+	return job.stopTimeout
 }

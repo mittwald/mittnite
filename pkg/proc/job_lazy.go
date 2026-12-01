@@ -34,7 +34,10 @@ func (job *LazyJob) AssertStarted(ctx context.Context) error {
 	// before the select below starts receiving
 	e := make(chan error, 1)
 
+	job.processWg.Add(1)
 	go func() {
+		defer job.processWg.Done()
+
 		err := job.startOnce(ctx, p)
 		switch {
 		case err == nil:
@@ -60,6 +63,10 @@ func (job *LazyJob) AssertStarted(ctx context.Context) error {
 }
 
 func (job *LazyJob) Run(ctx context.Context, errChan chan<- error) error {
+	// on shutdown, return only once a running process has exited (SIGTERM,
+	// then SIGKILL after stopTimeout), so mittnite does not exit before
+	defer job.processWg.Wait()
+
 	listenerWaitGroup := sync.WaitGroup{}
 	defer listenerWaitGroup.Wait()
 
