@@ -2,6 +2,8 @@ package proc
 
 import (
 	"context"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"testing"
@@ -300,4 +302,52 @@ func TestLazyJobDoesNotStartAfterCancellation(t *testing.T) {
 
 	assert.ErrorIs(t, job.AssertStarted(ctx), context.Canceled)
 	assert.Nil(t, job.process, "no process must be started once the context is cancelled")
+}
+
+func TestListenerClosesAcceptedConnectionWhenShutdownWinsTheStart(t *testing.T) {
+	job, err := NewLazyJob(&config.JobConfig{
+		BaseJobConfig: config.BaseJobConfig{Name: "lazy", Command: "sleep", Args: []string{"30"}},
+		Laziness:      &config.Laziness{},
+	})
+	require.NoError(t, err)
+
+	listener, err := NewListener(job, &config.Listener{Address: "127.0.0.1:0", Forward: "127.0.0.1:1"})
+	require.NoError(t, err)
+	addr := listener.socket.Addr().String()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// hold the start lock, so the accept loop blocks in AssertStarted with
+	// the accepted connection in hand while the shutdown begins
+	job.lazyStartLock.Lock()
+
+	runResult := make(chan error, 1)
+	go func() { runResult <- listener.Run(ctx) }()
+
+	client, err := net.Dial("tcp", addr)
+	require.NoError(t, err)
+	defer client.Close()
+
+	time.Sleep(200 * time.Millisecond) // let the accept loop reach AssertStarted
+	cancel()
+	require.ErrorIs(t, <-runResult, context.Canceled)
+	job.lazyStartLock.Unlock()
+
+	// the accepted connection must be closed instead of being left hanging
+	require.NoError(t, client.SetReadDeadline(time.Now().Add(3*time.Second)))
+	_, err = client.Read(make([]byte, 1))
+	assert.ErrorIs(t, err, io.EOF, "accepted connection must be closed on shutdown")
+
+	// and the listening socket must be closed, so new clients are refused
+	assert.Eventually(t, func() bool {
+		c, err := net.DialTimeout("tcp", addr, time.Second)
+		if err != nil {
+			return true
+		}
+		c.Close()
+		return false
+	}, 3*time.Second, 50*time.Millisecond, "listener socket must be closed on shutdown")
+
+	assert.Nil(t, job.process, "no process must be started")
 }
