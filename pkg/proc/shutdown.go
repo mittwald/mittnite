@@ -96,18 +96,7 @@ func validateStopOrder(jobs []config.JobConfig) error {
 	return nil
 }
 
-// registerJobStop records a started job run. During the shutdown the run is
-// cancelled at once; afterwards the run removes itself (unregisterJobStop).
-func (r *Runner) registerJobStop(name string, stop *jobStop) {
-	r.stopMu.Lock()
-	defer r.stopMu.Unlock()
-
-	if r.shuttingDown || r.ctx.Err() != nil {
-		stop.cancel()
-	}
-	r.jobStops[name] = append(r.jobStops[name], stop)
-}
-
+// unregisterJobStop removes a finished job run from the shutdown registry.
 func (r *Runner) unregisterJobStop(name string, stop *jobStop) {
 	r.stopMu.Lock()
 	defer r.stopMu.Unlock()
@@ -126,8 +115,8 @@ func (r *Runner) unregisterJobStop(name string, stop *jobStop) {
 
 // stopJobsInOrder cancels every running job run: runs of jobs without
 // stopAfter at once, the others once all runs of the jobs they wait for have
-// exited, each after its stopDelay. Runs started afterwards (e.g. via the
-// API) are cancelled right at their start (registerJobStop).
+// exited, each after its stopDelay. No runs are started afterwards
+// (Runner.startJob).
 func (r *Runner) stopJobsInOrder() {
 	r.stopMu.Lock()
 	if r.shuttingDown {

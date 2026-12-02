@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -51,9 +52,8 @@ func TestStopJobsInOrderCancelsEveryLiveRunOfAJob(t *testing.T) {
 	api1, api1Ctx := newRun()
 	api2, api2Ctx := newRun()
 	master, masterCtx := newRun("api")
-	runner.registerJobStop("api", api1)
-	runner.registerJobStop("api", api2)
-	runner.registerJobStop("master", master)
+	runner.jobStops["api"] = []*jobStop{api1, api2}
+	runner.jobStops["master"] = []*jobStop{master}
 
 	runner.stopJobsInOrder()
 
@@ -350,4 +350,28 @@ func TestListenerClosesAcceptedConnectionWhenShutdownWinsTheStart(t *testing.T) 
 	}, 3*time.Second, 50*time.Millisecond, "listener socket must be closed on shutdown")
 
 	assert.Nil(t, job.process, "no process must be started")
+}
+
+func TestStartJobIsRefusedOnceShuttingDown(t *testing.T) {
+	ignitionConfig := &config.Ignition{Jobs: []config.JobConfig{
+		{BaseJobConfig: config.BaseJobConfig{Name: "late", Command: "sleep", Args: []string{"30"}}},
+	}}
+
+	runner := NewRunner(context.Background(), nil, false, ignitionConfig)
+	require.NoError(t, runner.Init())
+	runner.errChan = make(chan error, 1)
+	runner.waitGroup = &sync.WaitGroup{}
+
+	runner.stopJobsNow() // shutdown has begun
+	runner.startJob(runner.jobs[0], JobPhaseReasonUnknown)
+
+	assert.Empty(t, runner.jobStops, "no run must be registered once the shutdown has begun")
+
+	done := make(chan struct{})
+	go func() { runner.waitGroup.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("no run must be counted in the wait group once the shutdown has begun")
+	}
 }

@@ -284,6 +284,15 @@ func (r *Runner) startJob(job Job, initialPhase JobPhaseReason) {
 		return
 	}
 
+	// admit the run and count it in the same critical section the shutdown
+	// uses to start stopping, so no run is added once the final wait may run
+	r.stopMu.Lock()
+	if r.shuttingDown || r.ctx.Err() != nil {
+		r.stopMu.Unlock()
+		log.WithField("job.name", job.GetName()).Warn("not starting job, mittnite is shutting down")
+		return
+	}
+
 	job.Init()
 
 	// the job gets its own context, so the shutdown can stop jobs in the
@@ -295,9 +304,10 @@ func (r *Runner) startJob(job Job, initialPhase JobPhaseReason) {
 		stop.delay = o.stopDelayDuration()
 	}
 
-	r.registerJobStop(job.GetName(), stop)
-
+	r.jobStops[job.GetName()] = append(r.jobStops[job.GetName()], stop)
 	r.waitGroup.Add(1)
+	r.stopMu.Unlock()
+
 	go func() {
 		defer r.waitGroup.Done()
 

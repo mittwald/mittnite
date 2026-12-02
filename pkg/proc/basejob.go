@@ -282,6 +282,14 @@ func (job *baseJob) startOnce(ctx context.Context, process chan<- *os.Process) e
 			// process seems to hang, kill process
 			_ = syscall.Kill(-job.cmd.Process.Pid, syscall.SIGKILL)
 			l.Error("forcefully killed job")
+
+			// return only once the process has exited, so jobs waiting for
+			// this one (stopAfter) are not stopped while it still runs
+			select {
+			case <-errChan:
+			case <-time.After(5 * time.Second):
+				l.Error("process did not exit after SIGKILL")
+			}
 			return nil
 
 		case err := <-errChan:

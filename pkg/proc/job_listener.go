@@ -123,19 +123,17 @@ func (l *Listener) run(ctx context.Context) <-chan error {
 			if err := l.job.AssertStarted(ctx); err != nil {
 				_ = conn.Close()
 
-				if ctx.Err() != nil {
-					// shutting down: AssertStarted refused to start the
-					// process and Run no longer reads errChan, so clean up
-					// here instead of blocking on the send below
+				select {
+				case errChan <- err:
+				case <-ctx.Done():
+					// shutting down: Run no longer reads errChan, so close
+					// the listener here instead of blocking on the send
 					if err := l.socket.Close(); err != nil {
 						log.WithField("job.name", l.job.Config.Name).
 							WithError(err).
 							Warn("cannot reliably close socket")
 					}
-					return
 				}
-
-				errChan <- err
 				return
 			}
 
