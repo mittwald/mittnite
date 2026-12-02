@@ -98,7 +98,9 @@ func (r *Runner) Boot() error {
 
 func (r *Runner) Run() error {
 	r.errChan = make(chan error)
+	r.stopMu.Lock()
 	r.waitGroup = &sync.WaitGroup{}
+	r.stopMu.Unlock()
 	r.runDone = make(chan struct{})
 	defer close(r.runDone)
 	ticker := time.NewTicker(5 * time.Second)
@@ -117,6 +119,9 @@ func (r *Runner) Run() error {
 		select {
 		case <-r.ctx.Done():
 			log.Info("context cancelled, waiting for jobs to shut down")
+			// close the admission of new runs before waiting (idempotent;
+			// the watcher started in exec may have done it already)
+			r.stopJobsInOrder()
 			return r.waitForJobsToShutDown(r.effectiveShutdownTimeout())
 
 		// wait for them all to finish, or one to fail
@@ -287,13 +292,16 @@ func (r *Runner) startJob(job Job, initialPhase JobPhaseReason) {
 	// admit the run and count it in the same critical section the shutdown
 	// uses to start stopping, so no run is added once the final wait may run
 	r.stopMu.Lock()
+	if r.waitGroup == nil {
+		r.stopMu.Unlock()
+		log.WithField("job.name", job.GetName()).Warn("not starting job, the runner is not running yet")
+		return
+	}
 	if r.shuttingDown || r.ctx.Err() != nil {
 		r.stopMu.Unlock()
 		log.WithField("job.name", job.GetName()).Warn("not starting job, mittnite is shutting down")
 		return
 	}
-
-	job.Init()
 
 	// the job gets its own context, so the shutdown can stop jobs in the
 	// configured order (stopJobsInOrder) instead of all at once
@@ -307,6 +315,9 @@ func (r *Runner) startJob(job Job, initialPhase JobPhaseReason) {
 	r.jobStops[job.GetName()] = append(r.jobStops[job.GetName()], stop)
 	r.waitGroup.Add(1)
 	r.stopMu.Unlock()
+
+	// outside stopMu: watch globs and stats may block on slow mounts
+	job.Init()
 
 	go func() {
 		defer r.waitGroup.Done()

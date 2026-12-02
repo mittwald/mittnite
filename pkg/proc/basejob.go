@@ -284,12 +284,9 @@ func (job *baseJob) startOnce(ctx context.Context, process chan<- *os.Process) e
 			l.Error("forcefully killed job")
 
 			// return only once the process has exited, so jobs waiting for
-			// this one (stopAfter) are not stopped while it still runs
-			select {
-			case <-errChan:
-			case <-time.After(5 * time.Second):
-				l.Error("process did not exit after SIGKILL")
-			}
+			// this one (stopAfter) are not stopped while it still runs; the
+			// runner's shutdown budget bounds a process that never exits
+			<-errChan
 			return nil
 
 		case err := <-errChan:

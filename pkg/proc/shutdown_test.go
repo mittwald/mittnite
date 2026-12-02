@@ -375,3 +375,24 @@ func TestStartJobIsRefusedOnceShuttingDown(t *testing.T) {
 		t.Fatal("no run must be counted in the wait group once the shutdown has begun")
 	}
 }
+
+func TestStartJobBeforeRunIsRefusedWithoutBlockingTheRunner(t *testing.T) {
+	ignitionConfig := &config.Ignition{Jobs: []config.JobConfig{
+		{BaseJobConfig: config.BaseJobConfig{Name: "early", Command: "sleep", Args: []string{"30"}}},
+	}}
+
+	runner := NewRunner(context.Background(), nil, false, ignitionConfig)
+	require.NoError(t, runner.Init())
+
+	// e.g. a start via the API before Run has set up the wait group
+	require.NotPanics(t, func() { runner.startJob(runner.jobs[0], JobPhaseReasonUnknown) })
+	assert.Empty(t, runner.jobStops)
+
+	locked := make(chan struct{})
+	go func() { runner.stopJobsNow(); close(locked) }()
+	select {
+	case <-locked:
+	case <-time.After(time.Second):
+		t.Fatal("stopMu must not stay locked after a refused start")
+	}
+}
