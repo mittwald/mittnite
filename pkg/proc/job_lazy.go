@@ -23,6 +23,11 @@ func (job *LazyJob) AssertStarted(ctx context.Context) error {
 	job.lazyStartLock.Lock()
 	defer job.lazyStartLock.Unlock()
 
+	// shutting down: do not start a process that Run no longer waits for
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	// Yes, this is tested twice. I know.
 	// https://en.wikipedia.org/wiki/Double-checked_locking
 	if job.process != nil {
@@ -65,7 +70,13 @@ func (job *LazyJob) AssertStarted(ctx context.Context) error {
 func (job *LazyJob) Run(ctx context.Context, errChan chan<- error) error {
 	// on shutdown, return only once a running process has exited (SIGTERM,
 	// then SIGKILL after stopTimeout), so mittnite does not exit before
-	defer job.processWg.Wait()
+	defer func() {
+		// an AssertStarted that passed its ctx check holds the lock until its
+		// processWg.Add is done; later ones see the cancelled ctx
+		job.lazyStartLock.Lock()
+		job.lazyStartLock.Unlock()
+		job.processWg.Wait()
+	}()
 
 	listenerWaitGroup := sync.WaitGroup{}
 	defer listenerWaitGroup.Wait()

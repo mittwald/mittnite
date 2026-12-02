@@ -29,6 +29,10 @@ func (job *CommonJob) stopDelayDuration() time.Duration {
 // which would block the shutdown until the safety timeout, and lazy jobs in
 // the stop order. Duplicate job names are merged: the runner uses the first
 // definition, the API may start another one, so the union must be acyclic.
+//
+// Lazy jobs are kept out of the stop order: whether a lazy job has a process
+// at shutdown depends on its traffic, so an order relative to it would only
+// sometimes take effect.
 func validateStopOrder(jobs []config.JobConfig) error {
 	after := make(map[string][]string, len(jobs))
 	lazy := make(map[string]bool, len(jobs))
@@ -143,8 +147,12 @@ func (r *Runner) stopJobsInOrder() {
 				l := log.WithField("job.name", name)
 
 				for _, dep := range s.after {
+					if len(stops[dep]) == 0 {
+						continue
+					}
+
+					l.WithField("job.stopAfter", dep).Info("waiting for job to stop first")
 					for _, ds := range stops[dep] {
-						l.WithField("job.stopAfter", dep).Info("waiting for job to stop first")
 						<-ds.done
 					}
 				}
@@ -158,6 +166,33 @@ func (r *Runner) stopJobsInOrder() {
 			}(name, s)
 		}
 	}
+}
+
+// stopJobsNow cancels every running job run at once, ignoring stopAfter and
+// stopDelay; used when a job has failed fatally.
+func (r *Runner) stopJobsNow() {
+	r.stopMu.Lock()
+	defer r.stopMu.Unlock()
+
+	r.shuttingDown = true
+	for _, runs := range r.jobStops {
+		for _, s := range runs {
+			s.cancel()
+		}
+	}
+}
+
+// stopNowBudget is the safety net for stopJobsNow: the longest single
+// stopTimeout plus one second for draining output, plus 5 seconds.
+func stopNowBudget(jobs []Job) time.Duration {
+	longest := ShutdownWaitingTimeSeconds * time.Second
+	for _, job := range jobs {
+		if o, ok := job.(stopOrderer); ok && o.effectiveStopTimeout() > longest {
+			longest = o.effectiveStopTimeout()
+		}
+	}
+
+	return longest + time.Second + 5*time.Second
 }
 
 // stopBudget is the safety net for waitForJobsToShutDown: the longest chain

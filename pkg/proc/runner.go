@@ -117,7 +117,7 @@ func (r *Runner) Run() error {
 		select {
 		case <-r.ctx.Done():
 			log.Info("context cancelled, waiting for jobs to shut down")
-			return r.waitForJobsToShutDown()
+			return r.waitForJobsToShutDown(r.effectiveShutdownTimeout())
 
 		// wait for them all to finish, or one to fail
 		case <-wgChan:
@@ -131,9 +131,10 @@ func (r *Runner) Run() error {
 		case err := <-r.errChan:
 			log.WithError(err).Error("job failed")
 			// the remaining jobs no longer follow the parent context; stop
-			// them in order and wait for that before giving up
-			r.stopJobsInOrder()
-			_ = r.waitForJobsToShutDown()
+			// them at once (the job others wait for may be the failed one)
+			// and wait for that before giving up
+			r.stopJobsNow()
+			_ = r.waitForJobsToShutDown(stopNowBudget(r.jobs))
 			return err
 		}
 	}
@@ -143,9 +144,9 @@ func (r *Runner) Run() error {
 // SIGKILL escalation (see startOnce) before the runner returns and mittnite
 // exits; errChan keeps being drained so no job goroutine blocks on a final
 // send. The timeout is a safety net in case a job goroutine hangs anyway.
-func (r *Runner) waitForJobsToShutDown() error {
+func (r *Runner) waitForJobsToShutDown(budget time.Duration) error {
 	done := waitGroupToChannel(r.waitGroup)
-	timeout := time.After(r.effectiveShutdownTimeout())
+	timeout := time.After(budget)
 
 	for {
 		select {

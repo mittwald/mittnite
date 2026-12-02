@@ -106,7 +106,8 @@ type BaseJobConfig struct {
 	EnableNamePrefix      *bool  `hcl:"enableNamePrefix" json:"enableNamePrefix"`
 
 	// StopTimeout is the time between SIGTERM and SIGKILL when mittnite shuts
-	// down (Go duration, e.g. "15m"); defaults to 10s
+	// down or a boot job exceeds its timeout (Go duration, e.g. "15m");
+	// defaults to 10s
 	StopTimeout string `hcl:"stopTimeout" json:"stopTimeout,omitempty"`
 }
 

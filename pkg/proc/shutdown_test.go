@@ -234,3 +234,70 @@ func TestFatalJobErrorStopsTheRemainingJobs(t *testing.T) {
 	// stopped the remaining job before it returns
 	assert.True(t, runner.jobs[0].GetPhase().Is(JobPhaseReasonStopped), "long-running job should be stopped before Run returns")
 }
+
+func TestFatalJobErrorStopsRemainingJobsWithoutStopOrder(t *testing.T) {
+	maxAttempts := 1
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "order")
+	apiReady, masterReady := filepath.Join(dir, "api-ready"), filepath.Join(dir, "master-ready")
+
+	// master waits for api in the ordered shutdown; api needs 2s after
+	// SIGTERM. After a fatal error both must get SIGTERM at once.
+	ignitionConfig := &config.Ignition{Jobs: []config.JobConfig{
+		{
+			BaseJobConfig: config.BaseJobConfig{
+				Name:    "master",
+				Command: "sh",
+				Args:    []string{"-c", `trap "echo master >> ` + marker + `; exit 0" TERM; touch ` + masterReady + `; while :; do sleep 0.1; done`},
+			},
+			StopAfter: []string{"api"},
+			StopDelay: "5s",
+		},
+		{
+			BaseJobConfig: config.BaseJobConfig{
+				Name:    "api",
+				Command: "sh",
+				Args:    []string{"-c", `trap "sleep 2; echo api >> ` + marker + `; exit 0" TERM; touch ` + apiReady + `; while :; do sleep 0.1; done`},
+			},
+		},
+		{
+			BaseJobConfig: config.BaseJobConfig{
+				Name:    "failing",
+				Command: "sh",
+				Args:    []string{"-c", "while [ ! -e " + apiReady + " ] || [ ! -e " + masterReady + " ]; do sleep 0.1; done; exit 1"},
+			},
+			MaxAttempts: &maxAttempts,
+		},
+	}}
+
+	runner := NewRunner(context.Background(), nil, false, ignitionConfig)
+	require.NoError(t, runner.Init())
+
+	runResult := make(chan error, 1)
+	go func() { runResult <- runner.Run() }()
+
+	select {
+	case err := <-runResult:
+		require.ErrorContains(t, err, "failing")
+	case <-time.After(15 * time.Second):
+		t.Fatal("runner did not return the job error")
+	}
+
+	content, err := os.ReadFile(marker)
+	require.NoError(t, err)
+	assert.Equal(t, "master\napi\n", string(content), "master must not wait for api after a fatal error")
+}
+
+func TestLazyJobDoesNotStartAfterCancellation(t *testing.T) {
+	job, err := NewLazyJob(&config.JobConfig{
+		BaseJobConfig: config.BaseJobConfig{Name: "lazy", Command: "sleep", Args: []string{"30"}},
+		Laziness:      &config.Laziness{},
+	})
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	assert.ErrorIs(t, job.AssertStarted(ctx), context.Canceled)
+	assert.Nil(t, job.process, "no process must be started once the context is cancelled")
+}
