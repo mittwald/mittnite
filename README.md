@@ -253,6 +253,30 @@ If there is a `lazy` block present, the process itself will only be started when
 
 When no connections have been active for a duration of at least `.lazy.coolDownTimeout`, mittnite will terminate the process again.
 
+When mittnite shuts down (SIGTERM or SIGINT), it sends SIGTERM to the process group of every job and SIGKILL to those still running after `stopTimeout` (Go duration, default `10s`). Raise it for jobs that need time to finish their work, and keep your container runtime's grace period (e.g. Kubernetes' `terminationGracePeriodSeconds`) above the whole shutdown.
+
+By default all jobs are stopped at the same time. With `stopAfter`, a job only gets its SIGTERM once all named jobs have exited, and after an optional `stopDelay` (Go duration). This keeps a backend running while a frontend finishes its in-flight requests:
+
+```hcl
+job "api" {
+  command = "/usr/local/bin/api"
+  stopTimeout = "14m"   # finish in-flight requests
+}
+
+job "backend" {
+  command = "/usr/local/bin/backend"
+  stopAfter = ["api"]   # SIGTERM only once api has exited ...
+  stopDelay = "30s"     # ... plus 30s for late work
+  stopTimeout = "1m"
+}
+```
+
+`stopAfter` must name other jobs of the configuration and must not form a cycle; lazy jobs can neither use `stopAfter`/`stopDelay` nor be named in `stopAfter`. Boot jobs support `stopTimeout` as well; for them it also applies when the boot job exceeds its `timeout`. Order and `stopTimeout` follow each job's main process: once it has exited, the job counts as stopped, even if other members of its process group are still running.
+
+When a job fails permanently (`maxAttempts` reached without `canFail`), mittnite stops the remaining jobs at once, without `stopAfter`/`stopDelay` (the job others wait for may be the failed one), and exits once they have stopped (SIGKILL after their `stopTimeout`), at the latest after a safety timeout. A job failing during the ordered shutdown does not cut it short: its exit releases the jobs waiting for it, and the others keep their time to finish.
+
+During the shutdown, `watch` blocks are no longer evaluated, and a second SIGTERM/SIGINT does not shorten it; use SIGKILL to end a long shutdown immediately.
+
 #### Boot Jobs
 
 Boot jobs are "special" jobs that are executed before regular `job` definitions. Boot jobs are required to run to completion before any regular jobs are started.
@@ -525,6 +549,8 @@ job webserver {
   # ...
 }
 ```
+
+`start` and `restart` of a stopped job answer `409 Conflict` while the job still has a live run (e.g. it is stopping or waiting between restart attempts) and `503 Service Unavailable` once mittnite is shutting down.
 
 ### Timestamp Formats
 

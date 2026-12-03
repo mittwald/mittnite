@@ -274,13 +274,29 @@ func (job *baseJob) startOnce(ctx context.Context, process chan<- *os.Process) e
 	case <-ctx.Done():
 		// ctx canceled, try to terminate job
 		_ = syscall.Kill(-job.cmd.Process.Pid, syscall.SIGTERM)
-		l.Info("sent SIGTERM to job's process group")
+		stopTimeout := job.effectiveStopTimeout()
+		l.WithField("job.stopTimeout", stopTimeout.String()).Info("sent SIGTERM to job's process group")
 
 		select {
-		case <-time.After(time.Second * ShutdownWaitingTimeSeconds):
+		case <-time.After(stopTimeout):
 			// process seems to hang, kill process
 			_ = syscall.Kill(-job.cmd.Process.Pid, syscall.SIGKILL)
 			l.Error("forcefully killed job")
+
+			// return only once the process has exited, so jobs waiting for
+			// this one (stopAfter) are not stopped while it still runs; the
+			// runner's shutdown budget bounds a process that never exits.
+			// Boot jobs are not part of the stop order and their timeout must
+			// bound the boot, so they wait at most maxWaitAfterKill.
+			if job.maxWaitAfterKill == 0 {
+				<-errChan
+				return nil
+			}
+			select {
+			case <-errChan:
+			case <-time.After(job.maxWaitAfterKill):
+				l.Error("process did not exit after SIGKILL")
+			}
 			return nil
 
 		case err := <-errChan:
