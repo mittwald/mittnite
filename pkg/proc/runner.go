@@ -135,6 +135,14 @@ func (r *Runner) Run() error {
 
 		// handle errors
 		case err := <-r.errChan:
+			if r.ctx.Err() != nil {
+				// the shutdown has begun (select picks among ready cases at
+				// random): keep the order, as waitForJobsToShutDown does
+				log.WithError(err).Warn("job failed during shutdown")
+				r.stopJobsInOrder()
+				return r.waitForJobsToShutDown(r.effectiveShutdownTimeout())
+			}
+
 			log.WithError(err).Error("job failed")
 			// the remaining jobs no longer follow the parent context; stop
 			// them at once (the job others wait for may be the failed one)
@@ -213,6 +221,8 @@ func (r *Runner) tick() {
 	for _, job := range toRestart {
 		r.removeJob(job)
 		r.addJobIfNotExists(job)
+		// refused while the old run has not exited yet; the phase stays,
+		// so a later tick retries
 		_ = r.startJob(job, JobPhaseReasonUnknown)
 	}
 }

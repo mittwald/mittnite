@@ -1,6 +1,7 @@
 package proc
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net"
@@ -8,7 +9,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"runtime"
+	"runtime/pprof"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -446,8 +448,9 @@ func TestStopBudgetCoversEveryDefinitionOfAJob(t *testing.T) {
 		return config.JobConfig{BaseJobConfig: config.BaseJobConfig{Name: "api", Command: "true", StopTimeout: stopTimeout}}
 	}
 
-	// the runner keeps the first definition, the API may start the second
-	runner := NewRunner(context.Background(), nil, false, &config.Ignition{Jobs: []config.JobConfig{job("20s"), job("2m")}})
+	// the runner keeps the first definition, the API may start another one;
+	// the longest is neither the first nor the last
+	runner := NewRunner(context.Background(), nil, false, &config.Ignition{Jobs: []config.JobConfig{job("20s"), job("2m"), job("30s")}})
 	require.NoError(t, runner.Init())
 
 	assert.Equal(t, 2*time.Minute+time.Second+5*time.Second, runner.shutdownTimeout)
@@ -455,29 +458,65 @@ func TestStopBudgetCoversEveryDefinitionOfAJob(t *testing.T) {
 }
 
 func TestStopHelpersEndWithRun(t *testing.T) {
+	helpers := func() int {
+		var buf bytes.Buffer
+		require.NoError(t, pprof.Lookup("goroutine").WriteTo(&buf, 1))
+		return strings.Count(buf.String(), "proc.(*Runner).stopJobsInOrder.func")
+	}
+
 	runner := NewRunner(context.Background(), nil, false, &config.Ignition{})
 	runner.runDone = make(chan struct{})
 
-	stopped := make(chan struct{})
+	cancelled := make(chan string, 2)
 	api := &jobStop{cancel: func() {}, done: make(chan struct{})} // never exits
-	master := &jobStop{cancel: func() { close(stopped) }, done: make(chan struct{}), after: []string{"api"}}
+	master := &jobStop{cancel: func() { cancelled <- "master" }, done: make(chan struct{}), after: []string{"api"}}
+	cron := &jobStop{cancel: func() { cancelled <- "cron" }, done: make(chan struct{}), delay: time.Hour}
 	runner.jobStops["api"] = []*jobStop{api}
 	runner.jobStops["master"] = []*jobStop{master}
+	runner.jobStops["cron"] = []*jobStop{cron}
 
-	before := runtime.NumGoroutine()
 	runner.stopJobsInOrder()
+	require.Eventually(t, func() bool { return helpers() == 2 }, 3*time.Second, 20*time.Millisecond,
+		"master waits for api, cron for its delay")
+
 	close(runner.runDone) // e.g. Run returned after the safety timeout
 
-	// polled by hand: assert.Eventually runs its own goroutines
-	deadline := time.Now().Add(3 * time.Second)
-	for runtime.NumGoroutine() > before && time.Now().Before(deadline) {
-		time.Sleep(20 * time.Millisecond)
-	}
-	assert.LessOrEqual(t, runtime.NumGoroutine(), before, "the helper waiting for api must end with Run")
+	assert.Eventually(t, func() bool { return helpers() == 0 }, 3*time.Second, 20*time.Millisecond,
+		"the helpers must end with Run")
+	assert.Empty(t, cancelled, "no job must be cancelled out of order once Run has returned")
+}
+
+func TestTickRestartsAFailedJobOnceItsRunHasExited(t *testing.T) {
+	ignitionConfig := &config.Ignition{Jobs: []config.JobConfig{
+		{BaseJobConfig: config.BaseJobConfig{Name: "failing", Command: "sleep", Args: []string{"30"}}},
+	}}
+
+	runner := NewRunner(context.Background(), nil, true, ignitionConfig)
+	require.NoError(t, runner.Init())
+	runner.errChan = make(chan error, 1)
+	runner.waitGroup = &sync.WaitGroup{}
+	job := runner.jobs[0].(*CommonJob)
+
+	// the failed run has set its phase but not exited yet
+	oldRun := &jobStop{cancel: func() {}, done: make(chan struct{})}
+	runner.jobStops["failing"] = []*jobStop{oldRun}
+	job.SetPhase(JobPhaseReasonFailed)
+
+	runner.tick()
+	assert.Equal(t, []*jobStop{oldRun}, runner.jobStops["failing"], "no restart while the old run is live")
+	assert.True(t, job.GetPhase().Is(JobPhaseReasonFailed), "the phase must stay for the next tick")
+
+	runner.unregisterJobStop("failing", oldRun)
+	runner.tick()
+	assert.Len(t, runner.jobStops["failing"], 1, "the failed job must be restarted once its run has exited")
+
+	runner.stopJobsNow()
+	done := make(chan struct{})
+	go func() { runner.waitGroup.Wait(); close(done) }()
 	select {
-	case <-stopped:
-		t.Fatal("master must not be cancelled out of order once Run has returned")
-	default:
+	case <-done:
+	case <-time.After(15 * time.Second):
+		t.Fatal("the run did not stop")
 	}
 }
 
