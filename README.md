@@ -273,7 +273,7 @@ job "backend" {
 
 `stopAfter` must name other jobs of the configuration and must not form a cycle; lazy jobs can neither use `stopAfter`/`stopDelay` nor be named in `stopAfter`. Boot jobs support `stopTimeout` as well; for them it also applies when the boot job exceeds its `timeout`. Order and `stopTimeout` follow each job's main process: once it has exited, the job counts as stopped, even if other members of its process group are still running.
 
-When a job fails permanently (`maxAttempts` reached without `canFail`), mittnite stops the remaining jobs at once, without `stopAfter`/`stopDelay` (the job others wait for may be the failed one), and exits once they have stopped (SIGKILL after their `stopTimeout`), at the latest after a safety timeout.
+When a job fails permanently (`maxAttempts` reached without `canFail`), mittnite stops the remaining jobs at once, without `stopAfter`/`stopDelay` (the job others wait for may be the failed one), and exits once they have stopped (SIGKILL after their `stopTimeout`), at the latest after a safety timeout. A job failing during the ordered shutdown does not cut it short: its exit releases the jobs waiting for it, and the others keep their time to finish.
 
 During the shutdown, `watch` blocks are no longer evaluated, and a second SIGTERM/SIGINT does not shorten it; use SIGKILL to end a long shutdown immediately.
 
@@ -549,6 +549,8 @@ job webserver {
   # ...
 }
 ```
+
+`start` and `restart` of a stopped job answer `409 Conflict` while the job still has a live run (e.g. it is stopping or waiting between restart attempts) and `503 Service Unavailable` once mittnite is shutting down.
 
 ### Timestamp Formats
 

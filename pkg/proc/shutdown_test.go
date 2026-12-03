@@ -4,8 +4,11 @@ import (
 	"context"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -47,8 +50,8 @@ func TestStopJobsInOrderCancelsEveryLiveRunOfAJob(t *testing.T) {
 		return &jobStop{cancel: cancel, done: make(chan struct{}), after: after}, ctx
 	}
 
-	// two runs of "api" (e.g. a second start via the API during a crash-loop
-	// backoff) and one "master" run waiting for api
+	// two runs of "api" (startJob admits one live run per name; the registry
+	// keeps a list regardless) and one "master" run waiting for api
 	api1, api1Ctx := newRun()
 	api2, api2Ctx := newRun()
 	master, masterCtx := newRun("api")
@@ -318,6 +321,10 @@ func TestListenerClosesAcceptedConnectionWhenShutdownWinsTheStart(t *testing.T) 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
+	accepted := make(chan struct{})
+	testHookAccepted = func() { close(accepted) }
+	defer func() { testHookAccepted = nil }()
+
 	// hold the start lock, so the accept loop blocks in AssertStarted with
 	// the accepted connection in hand while the shutdown begins
 	job.lazyStartLock.Lock()
@@ -329,7 +336,7 @@ func TestListenerClosesAcceptedConnectionWhenShutdownWinsTheStart(t *testing.T) 
 	require.NoError(t, err)
 	defer client.Close()
 
-	time.Sleep(200 * time.Millisecond) // let the accept loop reach AssertStarted
+	<-accepted // the accept loop calls AssertStarted next, which blocks on the lock
 	cancel()
 	require.ErrorIs(t, <-runResult, context.Canceled)
 	job.lazyStartLock.Unlock()
@@ -363,7 +370,7 @@ func TestStartJobIsRefusedOnceShuttingDown(t *testing.T) {
 	runner.waitGroup = &sync.WaitGroup{}
 
 	runner.stopJobsNow() // shutdown has begun
-	runner.startJob(runner.jobs[0], JobPhaseReasonUnknown)
+	assert.ErrorIs(t, runner.startJob(runner.jobs[0], JobPhaseReasonUnknown), errShuttingDown)
 
 	assert.Empty(t, runner.jobStops, "no run must be registered once the shutdown has begun")
 
@@ -385,7 +392,9 @@ func TestStartJobBeforeRunIsRefusedWithoutBlockingTheRunner(t *testing.T) {
 	require.NoError(t, runner.Init())
 
 	// e.g. a start via the API before Run has set up the wait group
-	require.NotPanics(t, func() { runner.startJob(runner.jobs[0], JobPhaseReasonUnknown) })
+	require.NotPanics(t, func() {
+		assert.ErrorIs(t, runner.startJob(runner.jobs[0], JobPhaseReasonUnknown), errRunnerNotRunning)
+	})
 	assert.Empty(t, runner.jobStops)
 
 	locked := make(chan struct{})
@@ -395,4 +404,109 @@ func TestStartJobBeforeRunIsRefusedWithoutBlockingTheRunner(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("stopMu must not stay locked after a refused start")
 	}
+}
+
+func TestConcurrentStartsOfAJobAdmitOneRun(t *testing.T) {
+	watched := filepath.Join(t.TempDir(), "watched.conf")
+	require.NoError(t, os.WriteFile(watched, []byte("x"), 0o644))
+
+	ignitionConfig := &config.Ignition{Jobs: []config.JobConfig{
+		{
+			BaseJobConfig: config.BaseJobConfig{Name: "watched", Command: "sleep", Args: []string{"30"}},
+			Watches:       []config.Watch{{Filename: watched}},
+		},
+	}}
+
+	runner := NewRunner(context.Background(), nil, false, ignitionConfig)
+	require.NoError(t, runner.Init())
+	runner.errChan = make(chan error, 2)
+	runner.waitGroup = &sync.WaitGroup{}
+
+	// e.g. two API starts of the same job at once: runs of a job share its
+	// state, so -race reports the overlap if both are admitted
+	results := make(chan error, 2)
+	for range 2 {
+		go func() { results <- runner.startJob(runner.jobs[0], JobPhaseReasonUnknown) }()
+	}
+	errs := []error{<-results, <-results}
+	assert.ElementsMatch(t, []error{nil, errJobHasLiveRun}, errs, "exactly one start must be admitted")
+
+	runner.stopJobsNow()
+	done := make(chan struct{})
+	go func() { runner.waitGroup.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(15 * time.Second):
+		t.Fatal("the run did not stop")
+	}
+}
+
+func TestStopBudgetCoversEveryDefinitionOfAJob(t *testing.T) {
+	job := func(stopTimeout string) config.JobConfig {
+		return config.JobConfig{BaseJobConfig: config.BaseJobConfig{Name: "api", Command: "true", StopTimeout: stopTimeout}}
+	}
+
+	// the runner keeps the first definition, the API may start the second
+	runner := NewRunner(context.Background(), nil, false, &config.Ignition{Jobs: []config.JobConfig{job("20s"), job("2m")}})
+	require.NoError(t, runner.Init())
+
+	assert.Equal(t, 2*time.Minute+time.Second+5*time.Second, runner.shutdownTimeout)
+	assert.Equal(t, 2*time.Minute+time.Second+5*time.Second, runner.stopNowTimeout)
+}
+
+func TestStopHelpersEndWithRun(t *testing.T) {
+	runner := NewRunner(context.Background(), nil, false, &config.Ignition{})
+	runner.runDone = make(chan struct{})
+
+	stopped := make(chan struct{})
+	api := &jobStop{cancel: func() {}, done: make(chan struct{})} // never exits
+	master := &jobStop{cancel: func() { close(stopped) }, done: make(chan struct{}), after: []string{"api"}}
+	runner.jobStops["api"] = []*jobStop{api}
+	runner.jobStops["master"] = []*jobStop{master}
+
+	before := runtime.NumGoroutine()
+	runner.stopJobsInOrder()
+	close(runner.runDone) // e.g. Run returned after the safety timeout
+
+	// polled by hand: assert.Eventually runs its own goroutines
+	deadline := time.Now().Add(3 * time.Second)
+	for runtime.NumGoroutine() > before && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	assert.LessOrEqual(t, runtime.NumGoroutine(), before, "the helper waiting for api must end with Run")
+	select {
+	case <-stopped:
+		t.Fatal("master must not be cancelled out of order once Run has returned")
+	default:
+	}
+}
+
+func TestAPIStartAnswersARefusedStart(t *testing.T) {
+	ignitionConfig := &config.Ignition{Jobs: []config.JobConfig{
+		{BaseJobConfig: config.BaseJobConfig{Name: "api", Command: "sleep", Args: []string{"30"}, Controllable: true}},
+	}}
+
+	runner := NewRunner(context.Background(), nil, false, ignitionConfig)
+	require.NoError(t, runner.Init())
+	runner.errChan = make(chan error, 1)
+	runner.waitGroup = &sync.WaitGroup{}
+	job := runner.jobs[0].(*CommonJob)
+
+	call := func(handler http.HandlerFunc) int {
+		req := httptest.NewRequest(http.MethodPost, "/v1/job/api/start", nil)
+		req = req.WithContext(context.WithValue(req.Context(), contextKeyJob, job))
+		rec := httptest.NewRecorder()
+		handler(rec, req)
+		return rec.Code
+	}
+
+	// a live run that has no process (yet): IsRunning is false
+	runner.jobStops["api"] = []*jobStop{{cancel: func() {}, done: make(chan struct{})}}
+	assert.Equal(t, http.StatusConflict, call(runner.apiV1StartJob))
+	assert.Equal(t, http.StatusConflict, call(runner.apiV1RestartJob))
+	delete(runner.jobStops, "api")
+
+	runner.stopJobsNow()
+	assert.Equal(t, http.StatusServiceUnavailable, call(runner.apiV1StartJob))
+	assert.Equal(t, http.StatusServiceUnavailable, call(runner.apiV1RestartJob))
 }

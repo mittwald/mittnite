@@ -2,6 +2,7 @@ package proc
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"runtime"
 	"sync"
@@ -139,7 +140,7 @@ func (r *Runner) Run() error {
 			// them at once (the job others wait for may be the failed one)
 			// and wait for that before giving up
 			r.stopJobsNow()
-			_ = r.waitForJobsToShutDown(stopNowBudget(r.jobs))
+			_ = r.waitForJobsToShutDown(r.effectiveStopNowTimeout())
 			return err
 		}
 	}
@@ -158,6 +159,9 @@ func (r *Runner) waitForJobsToShutDown(budget time.Duration) error {
 		case <-done:
 			return r.ctx.Err()
 
+		// a job failing during the ordered shutdown does not cut it short:
+		// its exit already releases the jobs waiting for it (stopAfter), and
+		// stopping the others at once would end their in-flight work
 		case err := <-r.errChan:
 			log.WithError(err).Warn("job failed during shutdown")
 
@@ -209,7 +213,7 @@ func (r *Runner) tick() {
 	for _, job := range toRestart {
 		r.removeJob(job)
 		r.addJobIfNotExists(job)
-		r.startJob(job, JobPhaseReasonUnknown)
+		_ = r.startJob(job, JobPhaseReasonUnknown)
 	}
 }
 
@@ -218,6 +222,9 @@ func (r *Runner) Init() error {
 		return err
 	}
 
+	// the budgets cover every definition: the runner uses the first one of a
+	// name, the API may start another one
+	defined := make([]Job, 0, len(r.IgnitionConfig.Jobs))
 	for j := range r.IgnitionConfig.Jobs {
 		var job Job
 		var err error
@@ -231,10 +238,12 @@ func (r *Runner) Init() error {
 		if err != nil {
 			return fmt.Errorf("error initializing job %s: %w", r.IgnitionConfig.Jobs[j].Name, err)
 		}
+		defined = append(defined, job)
 		r.addJobIfNotExists(job)
 	}
 
-	r.shutdownTimeout = stopBudget(r.jobs)
+	r.shutdownTimeout = stopBudget(defined)
+	r.stopNowTimeout = stopNowBudget(defined)
 
 	return nil
 }
@@ -246,6 +255,15 @@ func (r *Runner) effectiveShutdownTimeout() time.Duration {
 		return r.shutdownTimeout
 	}
 	return stopBudget(r.jobs)
+}
+
+// effectiveStopNowTimeout is the stopJobsNow counterpart of
+// effectiveShutdownTimeout.
+func (r *Runner) effectiveStopNowTimeout() time.Duration {
+	if r.stopNowTimeout > 0 {
+		return r.stopNowTimeout
+	}
+	return stopNowBudget(r.jobs)
 }
 
 func (r *Runner) exec() {
@@ -260,7 +278,7 @@ func (r *Runner) exec() {
 	}()
 
 	for i := range r.jobs {
-		r.startJob(r.jobs[i], JobPhaseReasonUnknown)
+		_ = r.startJob(r.jobs[i], JobPhaseReasonUnknown)
 	}
 }
 
@@ -270,7 +288,7 @@ func (r *Runner) jobExistsAndIsControllable(job *CommonJob) bool {
 
 func (r *Runner) addAndStartJob(job Job) {
 	r.addJobIfNotExists(job)
-	r.startJob(job, job.GetPhase().Reason)
+	_ = r.startJob(job, job.GetPhase().Reason)
 }
 
 func (r *Runner) addJobIfNotExists(job Job) {
@@ -282,25 +300,39 @@ func (r *Runner) addJobIfNotExists(job Job) {
 	r.jobs = append(r.jobs, job)
 }
 
-func (r *Runner) startJob(job Job, initialPhase JobPhaseReason) {
-	job.SetPhase(initialPhase)
-	phase := job.GetPhase()
-	if phase.Is(JobPhaseReasonStopped) || phase.Is(JobPhaseReasonFailed) || phase.Is(JobPhaseReasonCrashLooping) {
-		return
-	}
+var (
+	errRunnerNotRunning = errors.New("the runner is not running yet")
+	errShuttingDown     = errors.New("mittnite is shutting down")
+	errJobHasLiveRun    = errors.New("the job is still running")
+)
 
+// startJob starts a run of job. It refuses the start, without changing the
+// job's phase, before Run, once the shutdown has begun, and while the job
+// has a live run: runs of the same job share its state and must not overlap.
+func (r *Runner) startJob(job Job, initialPhase JobPhaseReason) error {
 	// admit the run and count it in the same critical section the shutdown
 	// uses to start stopping, so no run is added once the final wait may run
 	r.stopMu.Lock()
-	if r.waitGroup == nil {
-		r.stopMu.Unlock()
-		log.WithField("job.name", job.GetName()).Warn("not starting job, the runner is not running yet")
-		return
+	var refused error
+	switch {
+	case r.waitGroup == nil:
+		refused = errRunnerNotRunning
+	case r.shuttingDown || r.ctx.Err() != nil:
+		refused = errShuttingDown
+	case len(r.jobStops[job.GetName()]) > 0:
+		refused = errJobHasLiveRun
 	}
-	if r.shuttingDown || r.ctx.Err() != nil {
+	if refused != nil {
 		r.stopMu.Unlock()
-		log.WithField("job.name", job.GetName()).Warn("not starting job, mittnite is shutting down")
-		return
+		log.WithField("job.name", job.GetName()).WithError(refused).Info("not starting job")
+		return refused
+	}
+
+	job.SetPhase(initialPhase)
+	phase := job.GetPhase()
+	if phase.Is(JobPhaseReasonStopped) || phase.Is(JobPhaseReasonFailed) || phase.Is(JobPhaseReasonCrashLooping) {
+		r.stopMu.Unlock()
+		return nil
 	}
 
 	// the job gets its own context, so the shutdown can stop jobs in the
@@ -334,6 +366,8 @@ func (r *Runner) startJob(job Job, initialPhase JobPhaseReason) {
 			r.errChan <- err
 		}
 	}()
+
+	return nil
 }
 
 func (r *Runner) removeJob(job Job) {

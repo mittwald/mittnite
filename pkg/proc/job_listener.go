@@ -20,6 +20,10 @@ type Listener struct {
 	spinUpTimeout time.Duration
 }
 
+// testHookAccepted, if set, is called by the accept loop right after it has
+// accepted a connection and before it starts the lazy job.
+var testHookAccepted func()
+
 type acceptResult struct {
 	conn net.Conn
 	err  error
@@ -119,6 +123,10 @@ func (l *Listener) run(ctx context.Context) <-chan error {
 			log.WithField("job.name", l.job.Config.Name).
 				WithField("client.addr", conn.RemoteAddr()).
 				Info("accepted connection")
+
+			if testHookAccepted != nil {
+				testHookAccepted()
+			}
 
 			if err := l.job.AssertStarted(ctx); err != nil {
 				_ = conn.Close()

@@ -130,6 +130,9 @@ func (r *Runner) stopJobsInOrder() {
 	}
 	r.stopMu.Unlock()
 
+	// the helpers end with Run (runDone), e.g. when the safety timeout has
+	// cut the shutdown short; runDone is nil, and never ready, outside Run
+	runDone := r.runDone
 	for name, runs := range stops {
 		for _, s := range runs {
 			go func(name string, s *jobStop) {
@@ -142,13 +145,21 @@ func (r *Runner) stopJobsInOrder() {
 
 					l.WithField("job.stopAfter", dep).Info("waiting for job to stop first")
 					for _, ds := range stops[dep] {
-						<-ds.done
+						select {
+						case <-ds.done:
+						case <-runDone:
+							return
+						}
 					}
 				}
 
 				if s.delay > 0 {
 					l.WithField("job.stopDelay", s.delay.String()).Info("delaying stop")
-					time.Sleep(s.delay)
+					select {
+					case <-time.After(s.delay):
+					case <-runDone:
+						return
+					}
 				}
 
 				s.cancel()
@@ -189,10 +200,11 @@ func stopNowBudget(jobs []Job) time.Duration {
 // for draining the job's output, plus 5 seconds. Computed once in Init from
 // the validated job graph.
 func stopBudget(jobs []Job) time.Duration {
-	byName := make(map[string]stopOrderer, len(jobs))
+	// several definitions of a name are merged: the longest one counts
+	byName := make(map[string][]stopOrderer, len(jobs))
 	for _, job := range jobs {
 		if o, ok := job.(stopOrderer); ok {
-			byName[job.GetName()] = o
+			byName[job.GetName()] = append(byName[job.GetName()], o)
 		}
 	}
 
@@ -203,22 +215,22 @@ func stopBudget(jobs []Job) time.Duration {
 			return d
 		}
 
-		o, ok := byName[name]
-		if !ok {
-			return 0
-		}
+		var longest time.Duration
+		for _, o := range byName[name] {
+			var start time.Duration
+			for _, dep := range o.stopAfterJobs() {
+				if d := finishedAfter(dep); d > start {
+					start = d
+				}
+			}
 
-		var start time.Duration
-		for _, dep := range o.stopAfterJobs() {
-			if d := finishedAfter(dep); d > start {
-				start = d
+			if d := start + o.stopDelayDuration() + o.effectiveStopTimeout() + time.Second; d > longest {
+				longest = d
 			}
 		}
+		finish[name] = longest
 
-		d := start + o.stopDelayDuration() + o.effectiveStopTimeout() + time.Second
-		finish[name] = d
-
-		return d
+		return longest
 	}
 
 	longest := ShutdownWaitingTimeSeconds * time.Second

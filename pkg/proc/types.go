@@ -61,6 +61,8 @@ type Runner struct {
 
 	// shutdownTimeout is the safety net for the job shutdown, see stopBudget
 	shutdownTimeout time.Duration
+	// stopNowTimeout is the safety net for stopJobsNow, see stopNowBudget
+	stopNowTimeout time.Duration
 	// runDone is closed when Run returns; it ends the shutdown watcher
 	runDone chan struct{}
 
