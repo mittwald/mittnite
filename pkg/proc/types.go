@@ -112,6 +112,10 @@ type baseJob struct {
 	lastError    error
 	stopTimeout  time.Duration
 
+	// maxWaitAfterKill bounds the wait for the process to exit after
+	// SIGKILL; 0 waits until it has exited
+	maxWaitAfterKill time.Duration
+
 	phaseMu sync.Mutex
 	phase   JobPhase
 }
@@ -286,6 +290,8 @@ func NewBootJob(c *config.BootJobConfig) (*BootJob, error) {
 	}
 
 	bj.baseJob.init(&c.BaseJobConfig)
+	// below the 5s slack of bootShutdownTimeout
+	bj.maxWaitAfterKill = 2 * time.Second
 
 	t, err := parseStopTimeout(c.StopTimeout)
 	if err != nil {
