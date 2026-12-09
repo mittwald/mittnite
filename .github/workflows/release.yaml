@@ -9,6 +9,8 @@ jobs:
   build:
     name: Build and release image
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
 
@@ -24,4 +26,4 @@ jobs:
           version: v1.26.2
           args: release --clean --debug
         env:
-          GITHUB_TOKEN: ${{ secrets.RELEASE_USER_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
