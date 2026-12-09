@@ -74,13 +74,22 @@ func (r *Runner) apiV1StartJob(writer http.ResponseWriter, req *http.Request) {
 
 func (r *Runner) apiV1RestartJob(writer http.ResponseWriter, req *http.Request) {
 	job := req.Context().Value(contextKeyJob).(*CommonJob)
-	if !job.IsRunning() {
+	// Serialize running-job restarts with ordered shutdown admission.
+	r.stopMu.Lock()
+	if r.shuttingDown || r.ctx.Err() != nil {
+		r.stopMu.Unlock()
+		writeStartJobError(writer, errShuttingDown)
+		return
+	}
+	if job.IsRunning() {
+		job.Restart()
+		r.stopMu.Unlock()
+	} else {
+		r.stopMu.Unlock()
 		if err := r.startJob(job, JobPhaseReasonUnknown); err != nil {
 			writeStartJobError(writer, err)
 			return
 		}
-	} else {
-		job.Restart()
 	}
 	writer.WriteHeader(http.StatusOK)
 }

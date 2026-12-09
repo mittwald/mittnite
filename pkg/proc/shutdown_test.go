@@ -8,10 +8,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime/pprof"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -548,4 +550,47 @@ func TestAPIStartAnswersARefusedStart(t *testing.T) {
 	runner.stopJobsNow()
 	assert.Equal(t, http.StatusServiceUnavailable, call(runner.apiV1StartJob))
 	assert.Equal(t, http.StatusServiceUnavailable, call(runner.apiV1RestartJob))
+}
+
+func TestAPIRestartRejectsRunningJobDuringShutdown(t *testing.T) {
+	for _, canceled := range []bool{false, true} {
+		name := "ordered shutdown"
+		if canceled {
+			name = "canceled runner context"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			runner := NewRunner(ctx, nil, false, &config.Ignition{Jobs: []config.JobConfig{
+				{BaseJobConfig: config.BaseJobConfig{Name: "backend", Command: "sleep", Args: []string{"30"}}},
+			}})
+			require.NoError(t, runner.Init())
+			job := runner.jobs[0].(*CommonJob)
+			job.cmd = exec.Command("sleep", "30")
+			job.cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+			job.interrupt = func() {}
+			require.NoError(t, job.cmd.Start())
+			t.Cleanup(func() {
+				_ = job.cmd.Process.Kill()
+				_ = job.cmd.Wait()
+			})
+			require.True(t, job.IsRunning())
+
+			if canceled {
+				cancel()
+			} else {
+				runner.stopJobsInOrder()
+			}
+
+			req := httptest.NewRequest(http.MethodPost, "/v1/job/backend/restart", nil)
+			req = req.WithContext(context.WithValue(req.Context(), contextKeyJob, job))
+			rec := httptest.NewRecorder()
+			runner.apiV1RestartJob(rec, req)
+
+			assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
+			assert.Contains(t, rec.Body.String(), errShuttingDown.Error())
+			assert.False(t, job.restart.Load(), "rejected restart must not request a replacement process")
+			assert.True(t, job.IsRunning(), "rejected restart must leave the process running")
+		})
+	}
 }
