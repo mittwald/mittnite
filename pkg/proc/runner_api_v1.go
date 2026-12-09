@@ -64,19 +64,44 @@ func (r *Runner) apiV1JobMiddleware(next http.Handler) http.Handler {
 func (r *Runner) apiV1StartJob(writer http.ResponseWriter, req *http.Request) {
 	job := req.Context().Value(contextKeyJob).(*CommonJob)
 	if !job.IsRunning() {
-		r.startJob(job, JobPhaseReasonUnknown)
+		if err := r.startJob(job, JobPhaseReasonUnknown); err != nil {
+			writeStartJobError(writer, err)
+			return
+		}
 	}
 	writer.WriteHeader(http.StatusOK)
 }
 
 func (r *Runner) apiV1RestartJob(writer http.ResponseWriter, req *http.Request) {
 	job := req.Context().Value(contextKeyJob).(*CommonJob)
-	if !job.IsRunning() {
-		r.startJob(job, JobPhaseReasonUnknown)
-	} else {
+	// Serialize running-job restarts with ordered shutdown admission.
+	r.stopMu.Lock()
+	if r.shuttingDown || r.ctx.Err() != nil {
+		r.stopMu.Unlock()
+		writeStartJobError(writer, errShuttingDown)
+		return
+	}
+	if job.IsRunning() {
 		job.Restart()
+		r.stopMu.Unlock()
+	} else {
+		r.stopMu.Unlock()
+		if err := r.startJob(job, JobPhaseReasonUnknown); err != nil {
+			writeStartJobError(writer, err)
+			return
+		}
 	}
 	writer.WriteHeader(http.StatusOK)
+}
+
+// writeStartJobError answers a refused start: 409 while the job still has a
+// live run (e.g. it is stopping or between restarts), 503 otherwise.
+func writeStartJobError(writer http.ResponseWriter, err error) {
+	status := http.StatusServiceUnavailable
+	if errors.Is(err, errJobHasLiveRun) {
+		status = http.StatusConflict
+	}
+	http.Error(writer, err.Error(), status)
 }
 
 func (r *Runner) apiV1StopJob(writer http.ResponseWriter, req *http.Request) {
