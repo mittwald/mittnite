@@ -62,6 +62,9 @@ changelog:
     - '^docs:'
     - '^test:'
 release:
+  # Immutable releases are enabled: assets can only be uploaded while the
+  # release is a draft. The release workflow publishes it afterwards.
+  draft: true
   header: |
     > Upgrading across a major version? See [CHANGELOG.md](https://github.com/mittwald/mittnite/blob/master/CHANGELOG.md) for the breaking changes.
 dockers:
